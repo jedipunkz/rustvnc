@@ -412,4 +412,163 @@ mod tests {
             ]
         );
     }
+
+    fn pointer(x: u16, y: u16, buttons: u8) -> Input {
+        Input::Pointer { x, y, buttons }
+    }
+
+    fn button(button: PointerButton, pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn wheel(unit: MouseWheelUnit, delta: Vec2) -> Event {
+        Event::MouseWheel {
+            unit,
+            delta,
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn unfocused_view_ignores_keyboard() {
+        let mut i = RemoteInput::new(false);
+        let view = View {
+            focused: false,
+            ..VIEW
+        };
+        let mut out = Vec::new();
+        for event in [
+            key(Key::Enter, true, Modifiers::NONE),
+            Event::Text("a".into()),
+            Event::Copy,
+            Event::Paste("secret".into()),
+        ] {
+            i.handle(&event, &view, &mut out);
+        }
+        assert!(out.is_empty());
+    }
+
+    /// ローカルのクリップボードの中身は送らず、キーだけを送る。
+    #[test]
+    fn cut_and_paste_become_keys() {
+        let mut i = RemoteInput::new(false);
+        assert_eq!(
+            run(&mut i, &[Event::Cut, Event::Paste("secret".into())]),
+            [down(0x78), up(0x78), down(0x76), up(0x76)]
+        );
+    }
+
+    #[test]
+    fn text_characters_map_to_keysyms() {
+        let mut i = RemoteInput::new(false);
+        assert_eq!(
+            run(&mut i, &[Event::Text("Aé€".into())]),
+            [
+                down(0x41),
+                up(0x41),
+                down(0xe9),
+                up(0xe9),
+                down(0x0100_20ac),
+                up(0x0100_20ac)
+            ]
+        );
+    }
+
+    #[test]
+    fn shortcut_keysyms_cover_letters_digits_and_symbols() {
+        let ctrl = |key| keysym(key, Modifiers::CTRL, false);
+        assert_eq!(ctrl(Key::Num1), Some(0x31));
+        assert_eq!(ctrl(Key::Slash), Some(0x2f));
+        assert_eq!(ctrl(Key::Space), Some(0x20));
+        assert_eq!(
+            keysym(Key::A, Modifiers::CTRL | Modifiers::SHIFT, false),
+            Some(0x41)
+        );
+        // 修飾なしの文字は Text イベント側で送る。
+        assert_eq!(keysym(Key::Slash, Modifiers::SHIFT, false), None);
+        assert_eq!(keysym(Key::F1, Modifiers::NONE, false), Some(0xffbe));
+        assert_eq!(keysym(Key::AltRight, Modifiers::ALT, true), Some(0xffe8));
+        assert_eq!(keysym(Key::AltRight, Modifiers::ALT, false), Some(0xffea));
+    }
+
+    #[test]
+    fn pointer_moves_only_when_hovered_or_dragging() {
+        let mut i = RemoteInput::new(false);
+        let outside = View {
+            hovered: false,
+            ..VIEW
+        };
+        let moved = Event::PointerMoved(pos2(200.0, 100.0));
+        let mut out = Vec::new();
+        i.handle(&moved, &outside, &mut out);
+        assert!(out.is_empty());
+
+        // 同じ位置への移動は 1 回だけ送る。
+        assert_eq!(run(&mut i, &[moved.clone(), moved]), [pointer(200, 100, 0)]);
+
+        run(
+            &mut i,
+            &[button(PointerButton::Primary, pos2(200.0, 100.0), true)],
+        );
+        i.handle(&Event::PointerMoved(pos2(999.0, 999.0)), &outside, &mut out);
+        assert_eq!(out, [pointer(399, 199, 1)]);
+    }
+
+    #[test]
+    fn buttons_combine_and_are_released_on_focus_loss() {
+        let mut i = RemoteInput::new(false);
+        let pos = pos2(200.0, 100.0);
+        assert_eq!(
+            run(
+                &mut i,
+                &[
+                    // 押していないボタンの解放は送らない。
+                    button(PointerButton::Primary, pos, false),
+                    button(PointerButton::Primary, pos, true),
+                    button(PointerButton::Middle, pos, true),
+                    button(PointerButton::Primary, pos, false),
+                ]
+            ),
+            [
+                pointer(200, 100, 1),
+                pointer(200, 100, 3),
+                pointer(200, 100, 2)
+            ]
+        );
+
+        let mut out = Vec::new();
+        i.release_all(&mut out);
+        i.release_all(&mut out);
+        assert_eq!(out, [pointer(200, 100, 0)]);
+    }
+
+    #[test]
+    fn wheel_directions_units_and_limit() {
+        for (delta, bit) in [
+            (vec2(0.0, 1.0), 8),
+            (vec2(0.0, -1.0), 16),
+            (vec2(1.0, 0.0), 32),
+            (vec2(-1.0, 0.0), 64),
+        ] {
+            let mut i = RemoteInput::new(false);
+            assert_eq!(
+                run(&mut i, &[wheel(MouseWheelUnit::Line, delta)]),
+                [pointer(0, 0, bit), pointer(0, 0, 0)]
+            );
+        }
+
+        let count = |unit, y| {
+            let mut i = RemoteInput::new(false);
+            run(&mut i, &[wheel(unit, vec2(0.0, y))]).len() / 2
+        };
+        assert_eq!(count(MouseWheelUnit::Page, 1.0), 10);
+        assert_eq!(count(MouseWheelUnit::Line, 1000.0), 50);
+    }
 }
