@@ -3,6 +3,7 @@
 mod device;
 mod framebuffer;
 mod session;
+mod vencrypt;
 
 pub use device::{Device, load_devices, save_devices};
 pub use framebuffer::{Framebuffer, Patch};

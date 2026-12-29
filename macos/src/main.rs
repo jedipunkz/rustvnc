@@ -94,7 +94,9 @@ impl App {
             move || keychain::get(id),
             move || ctx.request_repaint(),
         );
-        let input = RemoteInput::new(!device.username.is_empty());
+        // TLS で認証するのは Mac 以外。
+        let apple = !device.username.is_empty() && device.fingerprint.is_empty();
+        let input = RemoteInput::new(apple);
         self.live.insert(
             id,
             Live {
@@ -103,6 +105,19 @@ impl App {
                 input,
             },
         );
+    }
+
+    /// 利用者が確認した証明書を記憶して接続し直す。
+    fn trust(&mut self, mut device: Device, fingerprint: String, ctx: &egui::Context) {
+        device.fingerprint = fingerprint;
+        let mut devices = self.devices.clone();
+        if let Some(d) = devices.iter_mut().find(|d| d.id == device.id) {
+            d.clone_from(&device);
+        }
+        match self.save(devices) {
+            Ok(()) => self.connect(&device, ctx),
+            Err(e) => self.error = Some(e),
+        }
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -245,6 +260,29 @@ impl App {
                     });
                 });
             }),
+            Some(Status::Untrusted(fingerprint)) => centered(ui, |ui| {
+                let (heading, message) = if device.fingerprint.is_empty() {
+                    ("証明書を確認", "初めて接続するサーバ。")
+                } else {
+                    (
+                        "証明書が変わった",
+                        "以前と違う証明書が届いた。サーバ側で更新した覚えがなければ、偽サーバの可能性がある。",
+                    )
+                };
+                ui.label(RichText::new(heading).heading().color(error_color(ui)));
+                ui.label(message);
+                ui.label("サーバの証明書の SHA-256 指紋が次と一致するときだけ信頼する。パスワードはまだ送っていない。");
+                ui.add(
+                    Label::new(RichText::new(&fingerprint).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
+                ui.add_space(12.0);
+                let button = Button::new("信頼して接続").min_size(BUTTON);
+                if ui.add(button).clicked() {
+                    self.trust(device.clone(), fingerprint, ui.ctx());
+                }
+            }),
             Some(Status::Connected) => {
                 let enabled = self.dialog.is_none();
                 if let Some(live) = self.live.get_mut(&device.id) {
@@ -277,13 +315,13 @@ impl App {
                         }
                         field(ui, "ホスト", TextEdit::singleline(&mut device.host).hint_text("192.168.1.10"));
                         field(ui, "ポート", TextEdit::singleline(port));
-                        field(ui, "ユーザー名", TextEdit::singleline(&mut device.username).hint_text("接続先が Mac のとき"));
+                        field(ui, "ユーザー名", TextEdit::singleline(&mut device.username).hint_text("Mac か wayvnc のとき"));
                         let hint = if *is_new { "" } else { "空欄なら変更しない" };
                         field(ui, "パスワード", TextEdit::singleline(password).password(true).hint_text(hint));
                     });
                     ui.add_space(12.0);
                     ui.weak("パスワードは macOS キーチェーンに保存する。");
-                    ui.weak("VNC の画面と入力は暗号化されない。信頼できないネットワークでは SSH トンネルか VPN を使う。");
+                    ui.weak("wayvnc などの TLS 接続を除き、画面と入力は暗号化されない。信頼できないネットワークでは SSH トンネルか VPN を使う。");
                     let selection = ui.visuals().selection;
                     if !error.is_empty() {
                         ui.add_space(8.0);
@@ -351,6 +389,10 @@ impl App {
             devices.push(device);
         } else if let Some(d) = devices.iter_mut().find(|d| d.id == id) {
             stale = needs_reconnect(d, &device, password);
+            // 別のサーバになるので、証明書は確認し直す。
+            if (&d.host, d.port) != (&device.host, device.port) {
+                device.fingerprint.clear();
+            }
             *d = device;
         }
         self.save(devices)?;
@@ -489,6 +531,7 @@ fn new_device() -> Device {
         host: String::new(),
         port: 5900,
         username: String::new(),
+        fingerprint: String::new(),
     }
 }
 
@@ -559,6 +602,7 @@ fn device_row(ui: &mut Ui, device: &Device, status: &Option<Status>, selected: b
         Some(Status::Connected) => (Color32::from_rgb(52, 199, 89), "接続済み"),
         Some(Status::Connecting) => (Color32::from_rgb(255, 204, 0), "接続処理中"),
         Some(Status::Failed(_)) => (Color32::from_rgb(255, 69, 58), "エラー"),
+        Some(Status::Untrusted(_)) => (Color32::from_rgb(255, 69, 58), "証明書の確認待ち"),
         None => (Color32::GRAY, "未接続"),
     };
     let size = Vec2::new(ui.available_width(), 44.0);
@@ -658,6 +702,7 @@ mod tests {
             host: "h".into(),
             port: 5900,
             username: "u".into(),
+            fingerprint: String::new(),
         }
     }
 
