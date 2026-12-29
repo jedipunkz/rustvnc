@@ -57,4 +57,31 @@ mod tests {
         assert!(load_devices(&path).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn overwrites_without_leaving_a_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("rustvnc-overwrite-{}", std::process::id()));
+        let path = dir.join("nested/devices.json");
+        let mut device = Device {
+            id: 1,
+            name: "a".into(),
+            host: "192.0.2.1".into(),
+            port: 5900,
+            username: "user".into(),
+        };
+        save_devices(&path, std::slice::from_ref(&device)).unwrap();
+        device.name = "b".into();
+        save_devices(&path, std::slice::from_ref(&device)).unwrap();
+
+        assert_eq!(load_devices(&path).unwrap(), [device]);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn username_is_optional_in_the_file() {
+        let json = r#"{"id":1,"name":"a","host":"192.0.2.1","port":5900}"#;
+        let device: Device = serde_json::from_str(json).unwrap();
+        assert_eq!(device.username, "");
+    }
 }

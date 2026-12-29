@@ -154,4 +154,68 @@ mod tests {
             (1, 1, 2, 3, 24)
         );
     }
+
+    #[test]
+    fn overlapping_copy_within_a_row() {
+        let mut fb = Framebuffer::default();
+        let pixels: Vec<u8> = (1..=4).flat_map(|r| [r, 0, 0, 0]).collect();
+
+        fb.resize(4, 1);
+        fb.draw(rect(0, 0, 4, 1), &pixels).unwrap();
+        fb.copy(rect(1, 0, 3, 1), rect(0, 0, 3, 1)).unwrap();
+        assert_eq!(reds(&fb), [1, 1, 2, 3]);
+
+        fb.draw(rect(0, 0, 4, 1), &pixels).unwrap();
+        fb.copy(rect(0, 0, 3, 1), rect(1, 0, 3, 1)).unwrap();
+        assert_eq!(reds(&fb), [2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn copy_rejects_size_mismatch_and_marks_only_the_destination() {
+        let mut fb = Framebuffer::default();
+        fb.resize(4, 4);
+        fb.take_patch().unwrap();
+        assert!(fb.copy(rect(0, 0, 2, 1), rect(0, 0, 1, 2)).is_err());
+        assert!(fb.take_patch().is_none());
+
+        fb.copy(rect(2, 3, 2, 1), rect(0, 0, 2, 1)).unwrap();
+        let p = fb.take_patch().unwrap();
+        assert_eq!((p.x, p.y, p.width, p.height), (2, 3, 2, 1));
+    }
+
+    #[test]
+    fn patch_holds_the_pixels_of_the_changed_area() {
+        let mut fb = Framebuffer::default();
+        assert!(fb.take_patch().is_none());
+        fb.resize(3, 3);
+        fb.take_patch().unwrap();
+
+        fb.draw(rect(1, 1, 2, 1), &[1, 2, 3, 0, 4, 5, 6, 0])
+            .unwrap();
+        let p = fb.take_patch().unwrap();
+        assert_eq!((p.x, p.y, p.width, p.height), (1, 1, 2, 1));
+        assert_eq!(p.rgba, [1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn empty_rect_changes_nothing() {
+        let mut fb = Framebuffer::default();
+        fb.resize(2, 2);
+        fb.take_patch().unwrap();
+        fb.draw(rect(2, 2, 0, 0), &[]).unwrap();
+        fb.copy(rect(0, 0, 0, 2), rect(1, 0, 0, 2)).unwrap();
+        assert!(fb.take_patch().is_none());
+    }
+
+    #[test]
+    fn resize_clears_the_screen_and_marks_all_of_it() {
+        let mut fb = Framebuffer::default();
+        fb.resize(1, 1);
+        fb.draw(rect(0, 0, 1, 1), &[9; 4]).unwrap();
+        fb.resize(2, 1);
+        assert_eq!(fb.size(), (2, 1));
+        let p = fb.take_patch().unwrap();
+        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 2, 1));
+        assert_eq!(p.rgba, [0, 0, 0, 255, 0, 0, 0, 255]);
+    }
 }
