@@ -1,29 +1,46 @@
 # rustvnc
 
-Rust 製の VNC viewer。左にデバイス一覧、右にリモート画面を表示する。
+A VNC viewer written in Rust. The device list is on the left and the remote screen is on the right.
 
-| フォルダ | 内容 |
+| Folder | Contents |
 |---|---|
-| `core/` | OS 共通: VNC 接続、画面バッファ、デバイス一覧の保存 |
-| `macos/` | macOS アプリ: GUI、入力変換、キーチェーン |
+| `core/` | OS-independent: VNC connection, framebuffer, device list storage |
+| `macos/` | macOS app: GUI, input conversion, Keychain |
 
-Windows 版は `windows/` に追加し、`core/` を共用する。
+A Windows version will be added in `windows/` and share `core/`.
 
-## 使い方
+## Install
+
+Download the DMG from [Releases](https://github.com/jedipunkz/rustvnc/releases) and copy `rustvnc.app` to `Applications`. It is a universal binary for Apple Silicon and Intel, built for macOS 11 or later.
+
+The app is not notarized, so macOS blocks the first launch. Allow it with "Open Anyway" in System Settings > Privacy & Security.
+
+## Usage
 
 ```bash
 cargo run --release
 cargo test --workspace
 ```
 
-- 接続先が Mac: 画面共有を有効にし、ユーザー名と Mac のログインパスワードを設定する。
-- それ以外: ユーザー名を空にし、VNC パスワードを設定する。
-- キー入力は、リモート画面をクリックして枠が付いている間だけ送る。
+- Connecting to a Mac: enable Screen Sharing on it, then set the user name and the Mac login password.
+- Connecting to anything else: leave the user name empty and set the VNC password.
+- Key input is sent only while the remote screen is focused. Click it to focus; a border appears.
 
-デバイス一覧は `~/Library/Application Support/rustvnc/devices.json`、パスワードはキーチェーン（サービス名 `rustvnc`）に保存する。
+The device list is stored in `~/Library/Application Support/rustvnc/devices.json`. Passwords are stored in the Keychain under the service name `rustvnc`.
 
-## 制約
+## Limitations
 
-- VNC の通信は暗号化されない。信頼できないネットワークでは SSH トンネルか VPN を使う。
-- リモート解像度は約 829 万画素（3840x2160）まで。5K 画面には接続できない（`vnc-rs` の上限）。
-- 英数 / かなキーとクリップボード共有は未対応。
+- VNC traffic is not encrypted. Use an SSH tunnel or a VPN on untrusted networks.
+- The remote resolution is limited to about 8.29 million pixels (3840x2160). 5K screens cannot be connected (a `vnc-rs` limit).
+- The Eisu / Kana keys and clipboard sharing are not supported.
+
+## Release
+
+1. Bump `version` in `Cargo.toml`.
+2. Run `cargo check` to update `Cargo.lock`.
+3. Push to `main`.
+4. Start the `release` workflow in one of two ways.
+   - Manual: Actions > release > Run workflow, with `main` selected. This also creates the tag `v<version>`.
+   - Tag: `git tag v<version> && git push origin v<version>`
+
+A manual run on any other branch keeps the DMG as an Actions artifact and does not publish it.
