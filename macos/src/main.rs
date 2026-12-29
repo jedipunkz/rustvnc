@@ -8,8 +8,9 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, CentralPanel, Color32, ColorImage, EventFilter, Id, Layout, Modal, Panel, Rect,
-    RichText, ScrollArea, Sense, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2,
+    self, Align, Button, CentralPanel, Color32, ColorImage, Event, EventFilter, Frame, Id, Key,
+    Layout, Modal, Panel, Rect, Response, RichText, ScrollArea, Sense, TextEdit, TextureHandle,
+    TextureOptions, Ui, Vec2, pos2,
 };
 use input::{RemoteInput, View};
 use rustvnc_core::{Device, Session, Status, load_devices, save_devices};
@@ -45,6 +46,7 @@ enum Dialog {
         password: String,
         is_new: bool,
         error: String,
+        opened: bool,
     },
     Delete(Device),
 }
@@ -222,48 +224,61 @@ impl App {
             return;
         };
         let mut keep = true;
-        let modal = Modal::new(Id::unique("dialog")).show(ctx, |ui| {
-            ui.set_width(340.0);
+        let is_edit = matches!(dialog, Dialog::Edit { .. });
+        let frame = Frame::popup(&ctx.global_style()).inner_margin(20.0);
+        let modal = Modal::new(Id::unique("dialog")).frame(frame).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.spacing_mut().button_padding = Vec2::new(14.0, 5.0);
             match &mut dialog {
-                Dialog::Edit { device, port, password, is_new, error } => {
+                Dialog::Edit { device, port, password, is_new, error, opened } => {
+                    // 「追加」などを Enter で押して開いたフレームでは保存しない。
+                    let enter = *opened && enter_pressed(ui);
                     ui.heading(if *is_new { "デバイスを追加" } else { "デバイスを編集" });
-                    egui::Grid::new("form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                        field(ui, "名前", TextEdit::singleline(&mut device.name));
+                    ui.add_space(12.0);
+                    egui::Grid::new("form").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+                        let name = field(ui, "名前", TextEdit::singleline(&mut device.name).hint_text("空欄ならホスト名"));
+                        if !std::mem::replace(opened, true) {
+                            name.request_focus();
+                        }
                         field(ui, "ホスト", TextEdit::singleline(&mut device.host).hint_text("192.168.1.10"));
                         field(ui, "ポート", TextEdit::singleline(port));
                         field(ui, "ユーザー名", TextEdit::singleline(&mut device.username).hint_text("接続先が Mac のとき"));
                         let hint = if *is_new { "" } else { "空欄なら変更しない" };
                         field(ui, "パスワード", TextEdit::singleline(password).password(true).hint_text(hint));
                     });
+                    ui.add_space(12.0);
                     ui.weak("パスワードは macOS キーチェーンに保存する。");
                     ui.weak("VNC の画面と入力は暗号化されない。信頼できないネットワークでは SSH トンネルか VPN を使う。");
+                    let selection = ui.visuals().selection;
                     if !error.is_empty() {
+                        ui.add_space(8.0);
                         ui.colored_label(ui.visuals().error_fg_color, error.as_str());
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() {
-                            match self.submit(device, port, password, *is_new) {
-                                Ok(()) => keep = false,
-                                Err(e) => *error = e,
-                            }
+                    let (save, cancel) = buttons(ui, "保存", selection.bg_fill, selection.stroke.color);
+                    if save.clicked() || enter && !cancel.has_focus() {
+                        match self.submit(device, port, password, *is_new) {
+                            Ok(()) => keep = false,
+                            Err(e) => *error = e,
                         }
-                        keep &= !ui.button("キャンセル").clicked();
-                    });
+                    }
+                    keep &= !cancel.clicked();
                 }
                 Dialog::Delete(device) => {
                     ui.heading("デバイスを削除");
-                    ui.label(format!("「{}」と保存済みパスワードを削除する。元に戻せない。", device.name));
-                    ui.horizontal(|ui| {
-                        if ui.button("削除").clicked() {
-                            self.error = self.delete(device.id).err();
-                            keep = false;
-                        }
-                        keep &= !ui.button("キャンセル").clicked();
-                    });
+                    ui.add_space(12.0);
+                    ui.label(format!("「{}」と保存済みパスワードを削除する。\n元に戻せない。", device.name));
+                    let (delete, cancel) = buttons(ui, "削除", Color32::from_rgb(200, 40, 30), Color32::WHITE);
+                    if delete.clicked() {
+                        self.error = self.delete(device.id).err();
+                        keep = false;
+                    }
+                    keep &= !cancel.clicked();
                 }
             }
         });
-        if keep && !modal.should_close() {
+        // 入力を失わないよう、編集中は背景のクリックで閉じない。
+        let ignore = is_edit && modal.backdrop_response.clicked();
+        if keep && (ignore || !modal.should_close()) {
             self.dialog = Some(dialog);
         }
     }
@@ -468,13 +483,53 @@ fn edit_dialog(device: Device, is_new: bool) -> Dialog {
         password: String::new(),
         is_new,
         error: String::new(),
+        opened: false,
     }
 }
 
-fn field(ui: &mut Ui, label: &str, edit: TextEdit<'_>) {
+fn field(ui: &mut Ui, label: &str, edit: TextEdit<'_>) -> Response {
     let label = ui.label(label);
-    ui.add(edit.desired_width(220.0)).labelled_by(label.id);
+    let response = ui
+        .add(edit.desired_width(f32::INFINITY))
+        .labelled_by(label.id);
+    // Enter で外れるフォーカスを戻し、エラー後もそのまま直せるようにする。
+    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        response.request_focus();
+    }
     ui.end_row();
+    response
+}
+
+/// 押しっぱなしと IME の変換確定を除いた Enter。
+fn enter_pressed(ui: &Ui) -> bool {
+    ui.input(|i| {
+        // macOS の winit は変換確定の Enter を送らないが、同じフレームに来ても保存しない。
+        !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
+            && i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+    })
+}
+
+/// macOS の並びで右端に主ボタン、その左にキャンセルを置く。
+fn buttons(ui: &mut Ui, primary: &str, fill: Color32, text: Color32) -> (Response, Response) {
+    ui.add_space(16.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let primary = Button::new(RichText::new(primary).color(text)).fill(fill);
+            (ui.add(primary), ui.button("キャンセル"))
+        })
+        .inner
+    })
+    .inner
 }
 
 #[cfg(test)]
