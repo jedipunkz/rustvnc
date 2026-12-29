@@ -211,8 +211,49 @@ fn wrong_password_is_reported() {
         let _ = s.read_to_end(&mut Vec::new());
     });
     let session = Session::connect(device(port), || Ok("secret".into()), || {});
-    // RFB 3.8 ではサーバが返した理由がそのまま届く。
-    assert!(wait_failure(&session).contains("bad password"));
+    assert_eq!(wait_failure(&session), "パスワードが違う (bad password)");
+    server.join().unwrap();
+}
+
+/// 認証方式を出す前の拒否は、パスワードの誤りとして扱わない。
+#[test]
+fn refusal_before_auth_is_not_a_wrong_password() {
+    let (port, server) = serve(|mut s| {
+        s.write_all(b"RFB 003.008\n").unwrap();
+        read::<12>(&mut s);
+        s.write_all(&[0, 0, 0, 0, 4]).unwrap(); // security: 0 件 + 理由
+        s.write_all(b"busy").unwrap();
+        let _ = s.read_to_end(&mut Vec::new());
+    });
+    let session = Session::connect(device(port), || Ok("secret".into()), || {});
+    let message = wait_failure(&session);
+    assert!(message.contains("busy"), "{message}");
+    assert!(!message.contains("パスワード"), "{message}");
+    server.join().unwrap();
+}
+
+/// 認証に通った後の失敗も、パスワードの誤りとして扱わない。
+#[test]
+fn failure_after_auth_is_not_a_wrong_password() {
+    let (port, server) = serve(|mut s| {
+        s.write_all(b"RFB 003.008\n").unwrap();
+        read::<12>(&mut s);
+        s.write_all(&[1, 2]).unwrap(); // security: VncAuth
+        read::<1>(&mut s);
+        s.write_all(&[7; 16]).unwrap(); // challenge
+        read::<16>(&mut s);
+        s.write_all(&[0; 4]).unwrap(); // 認証成功
+        read::<1>(&mut s); // ClientInit
+        s.write_all(&[0, 2, 0, 1]).unwrap(); // 2x1
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .unwrap();
+        s.write_all(&[0xff; 4]).unwrap(); // 長すぎる画面名
+        let _ = s.read_to_end(&mut Vec::new());
+    });
+    let session = Session::connect(device(port), || Ok("secret".into()), || {});
+    let message = wait_failure(&session);
+    assert!(message.contains("exceeds size limit"), "{message}");
+    assert!(!message.contains("パスワード"), "{message}");
     server.join().unwrap();
 }
 
