@@ -8,9 +8,10 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Button, CentralPanel, Color32, ColorImage, Event, EventFilter, Frame, Id, Key,
-    Layout, Modal, Panel, Rect, Response, RichText, ScrollArea, Sense, TextEdit, TextureHandle,
-    TextureOptions, Ui, Vec2, pos2,
+    self, Align, Button, CentralPanel, Color32, ColorImage, Event, EventFilter, FontSelection,
+    Frame, Id, Key, Label, Layout, Modal, Panel, Rect, Response, RichText, Role, ScrollArea, Sense,
+    Spinner, StrokeKind, TextEdit, TextWrapMode, TextureHandle, TextureOptions, Ui, UiBuilder,
+    Vec2, WidgetInfo, WidgetText, pos2,
 };
 use input::{RemoteInput, View};
 use rustvnc_core::{Device, Session, Status, load_devices, save_devices};
@@ -114,31 +115,15 @@ impl App {
         });
         ui.separator();
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let mut connect = None;
             for device in &self.devices {
-                let (color, state) = match self.live.get(&device.id).map(|l| l.session.status()) {
-                    Some(Status::Connected) => (Color32::from_rgb(52, 199, 89), "接続中"),
-                    Some(Status::Connecting) => (Color32::from_rgb(255, 204, 0), "接続処理中"),
-                    Some(Status::Failed(_)) => (Color32::from_rgb(255, 69, 58), "エラー"),
-                    None => (Color32::GRAY, "未接続"),
-                };
-                let selected = self.selected == Some(device.id);
-                let row = ui
-                    .horizontal(|ui| {
-                        let (dot, response) =
-                            ui.allocate_exact_size(Vec2::new(10.0, 26.0), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.0, color);
-                        response.on_hover_text(state);
-                        let size = Vec2::new(ui.available_width(), 26.0);
-                        ui.add(
-                            egui::Button::selectable(selected, &device.name)
-                                .truncate()
-                                .min_size(size),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(format!("{}:{} ({state})", device.host, device.port));
+                let status = self.live.get(&device.id).map(|l| l.session.status());
+                let row = device_row(ui, device, &status, self.selected == Some(device.id));
                 if row.clicked() {
                     self.selected = Some(device.id);
+                }
+                if row.double_clicked() && matches!(status, None | Some(Status::Failed(_))) {
+                    connect = Some(device.clone());
                 }
                 row.context_menu(|ui| {
                     if ui.button("編集").clicked() {
@@ -151,13 +136,16 @@ impl App {
                     }
                 });
             }
+            if let Some(device) = connect {
+                self.connect(&device, ui.ctx());
+            }
         });
     }
 
     fn main_pane(&mut self, ui: &mut Ui) {
         if let Some(error) = self.error.clone() {
-            ui.horizontal(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(error_color(ui), error);
                 if ui.button("閉じる").clicked() {
                     self.error = None;
                 }
@@ -169,26 +157,24 @@ impl App {
             .find(|d| Some(d.id) == self.selected)
             .cloned()
         else {
-            ui.centered_and_justified(|ui| ui.label("左の「＋ 追加」からデバイスを登録する"));
+            centered(ui, |ui| {
+                ui.heading("デバイスがない");
+                ui.weak("接続先を登録すると、ここに画面を表示する。");
+                ui.add_space(12.0);
+                if ui.add(primary_button(ui, "デバイスを追加")).clicked() {
+                    self.dialog = Some(edit_dialog(new_device(), true));
+                }
+            });
             return;
         };
         let status = self.live.get(&device.id).map(|l| l.session.status());
+        let address = format!("{}:{}", device.host, device.port);
 
         ui.horizontal(|ui| {
-            ui.strong(&device.name);
-            ui.weak(format!("{}:{}", device.host, device.port));
+            // ボタンの幅を先に確保し、長い名前は残りの幅で省略する。
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                match status {
-                    Some(Status::Connected) if ui.button("切断").clicked() => {
-                        self.live.remove(&device.id);
-                    }
-                    Some(Status::Connecting) if ui.button("中止").clicked() => {
-                        self.live.remove(&device.id);
-                    }
-                    None | Some(Status::Failed(_)) if ui.button("接続").clicked() => {
-                        self.connect(&device, ui.ctx());
-                    }
-                    _ => {}
+                if status == Some(Status::Connected) && ui.button("切断").clicked() {
+                    self.live.remove(&device.id);
                 }
                 if ui.button("削除").clicked() {
                     self.dialog = Some(Dialog::Delete(device.clone()));
@@ -196,26 +182,73 @@ impl App {
                 if ui.button("編集").clicked() {
                     self.dialog = Some(edit_dialog(device.clone(), false));
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let address = WidgetText::from(RichText::new(&address).weak()).into_galley(
+                        ui,
+                        Some(TextWrapMode::Extend),
+                        f32::INFINITY,
+                        FontSelection::Default,
+                    );
+                    let rest = ui.available_width();
+                    let name = rest - address.size().x - ui.spacing().item_spacing.x;
+                    ui.scope(|ui| {
+                        ui.set_max_width(name.max(rest * 0.5));
+                        ui.add(Label::new(RichText::new(&device.name).strong()).truncate());
+                    });
+                    ui.add(Label::new(address.job.clone()).truncate());
+                });
             });
         });
         ui.separator();
 
-        let enabled = self.dialog.is_none();
-        match self.live.get_mut(&device.id) {
-            None => {
-                ui.centered_and_justified(|ui| ui.label("未接続"));
-            }
-            Some(live) => match live.session.status() {
-                Status::Connecting => {
-                    ui.centered_and_justified(|ui| ui.spinner());
+        match status {
+            None => centered(ui, |ui| {
+                ui.add(Label::new(RichText::new(&device.name).heading().strong()).truncate());
+                ui.add(Label::new(RichText::new(&address).weak()).truncate());
+                ui.add_space(12.0);
+                if ui.add(primary_button(ui, "接続")).clicked() {
+                    self.connect(&device, ui.ctx());
                 }
-                Status::Failed(message) => {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new(message).color(ui.visuals().error_fg_color))
+            }),
+            Some(Status::Connecting) => centered(ui, |ui| {
+                ui.add(Spinner::new().size(28.0));
+                ui.add_space(4.0);
+                ui.add(Label::new(format!("{} に接続中", device.host)).truncate());
+                ui.add_space(12.0);
+                if ui.add(Button::new("中止").min_size(BUTTON)).clicked() {
+                    self.live.remove(&device.id);
+                }
+            }),
+            Some(Status::Failed(message)) => centered(ui, |ui| {
+                // 見出しになる前置きは本文で繰り返さない。
+                let (heading, message) = message
+                    .split_once(": ")
+                    .filter(|(head, _)| ["接続できない", "切断された"].contains(head))
+                    .unwrap_or(("接続エラー", &message));
+                ui.label(RichText::new(heading).heading().color(error_color(ui)));
+                // サーバが送る長い理由でボタンを画面外へ押し出さない。
+                ScrollArea::vertical()
+                    .max_height((ui.available_height() - 80.0).clamp(40.0, 160.0))
+                    .show(ui, |ui| ui.add(Label::new(message).wrap().selectable(true)));
+                ui.add_space(12.0);
+                let width = BUTTON.x * 2.0 + ui.spacing().item_spacing.x;
+                ui.allocate_ui(Vec2::new(width, BUTTON.y), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.add(primary_button(ui, "再接続")).clicked() {
+                            self.connect(&device, ui.ctx());
+                        }
+                        if ui.add(Button::new("編集").min_size(BUTTON)).clicked() {
+                            self.dialog = Some(edit_dialog(device.clone(), false));
+                        }
                     });
+                });
+            }),
+            Some(Status::Connected) => {
+                let enabled = self.dialog.is_none();
+                if let Some(live) = self.live.get_mut(&device.id) {
+                    live.show(ui, device.id, enabled);
                 }
-                Status::Connected => live.show(ui, device.id, enabled),
-            },
+            }
         }
     }
 
@@ -252,7 +285,7 @@ impl App {
                     let selection = ui.visuals().selection;
                     if !error.is_empty() {
                         ui.add_space(8.0);
-                        ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                        ui.colored_label(error_color(ui), error.as_str());
                     }
                     let (save, cancel) = buttons(ui, "保存", selection.bg_fill, selection.stroke.color);
                     if save.clicked() || enter && !cancel.has_focus() {
@@ -485,6 +518,86 @@ fn edit_dialog(device: Device, is_new: bool) -> Dialog {
         error: String::new(),
         opened: false,
     }
+}
+
+const BUTTON: Vec2 = Vec2::new(112.0, 32.0);
+
+fn primary_button(ui: &Ui, text: &str) -> Button<'static> {
+    let selection = &ui.visuals().selection;
+    Button::new(RichText::new(text).color(selection.stroke.color))
+        .fill(selection.bg_fill)
+        .min_size(BUTTON)
+}
+
+/// 既定の赤は背景との差が小さく読みにくい。
+fn error_color(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(255, 110, 100)
+    } else {
+        Color32::from_rgb(190, 25, 20)
+    }
+}
+
+/// 残りの領域の中央に、短い案内とボタンを縦に並べる。
+fn centered(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let area = ui.available_rect_before_wrap();
+    let size = Vec2::new(area.width().min(420.0), area.height());
+    let rect = Rect::from_center_size(area.center(), size);
+    let layout = Layout::top_down(Align::Center);
+    ui.scope_builder(UiBuilder::new().max_rect(rect).layout(layout), |ui| {
+        // 内容の高さはどの状態でも 110 前後。
+        ui.add_space(((area.height() - 110.0) / 2.0).max(0.0));
+        add(ui);
+    });
+}
+
+/// 名前と接続状態の 2 行。行全体を 1 つのボタンとして扱う。
+fn device_row(ui: &mut Ui, device: &Device, status: &Option<Status>, selected: bool) -> Response {
+    let (color, state) = match status {
+        Some(Status::Connected) => (Color32::from_rgb(52, 199, 89), "接続済み"),
+        Some(Status::Connecting) => (Color32::from_rgb(255, 204, 0), "接続処理中"),
+        Some(Status::Failed(_)) => (Color32::from_rgb(255, 69, 58), "エラー"),
+        None => (Color32::GRAY, "未接続"),
+    };
+    let size = Vec2::new(ui.available_width(), 44.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        let label = format!("{} {state}", device.name);
+        WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, label)
+    });
+
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 14.0, rect.center().y), 4.0, color);
+    let weak = if selected || response.hovered() {
+        visuals.text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let left = rect.left() + 28.0;
+    for (text, y, color) in [
+        (RichText::new(&device.name), 14.0, visuals.text_color()),
+        (RichText::new(state).size(11.0), 31.0, weak),
+    ] {
+        let galley = WidgetText::from(text).into_galley(
+            ui,
+            Some(TextWrapMode::Truncate),
+            rect.right() - 8.0 - left,
+            FontSelection::Default,
+        );
+        let pos = pos2(left, rect.top() + y - galley.size().y / 2.0);
+        ui.painter().galley(pos, galley, color);
+    }
+    response.on_hover_text(format!("{}\n{}:{}", device.name, device.host, device.port))
 }
 
 fn field(ui: &mut Ui, label: &str, edit: TextEdit<'_>) -> Response {
