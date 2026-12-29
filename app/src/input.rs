@@ -130,12 +130,22 @@ impl RemoteInput {
             Event::Text(text) if !self.shortcut_held() => {
                 text.chars().for_each(|c| tap(char_keysym(c), out));
             }
-            // egui が Cmd+C/X/V を専用イベントに置き換えるため、元のキーに戻す。
+            // Windows の egui は Shift+Delete / Shift+Insert も切り取り / 貼り付けに置き換える。
+            // Cmd/Ctrl+Shift+X/V は置き換えないため、Shift が押されていればこちらになる。
+            Event::Cut if self.shift_held() => tap(0xffff, out),
+            Event::Paste(_) | Event::PasteImage(_) if self.shift_held() => tap(0xff63, out),
+            // egui が Cmd/Ctrl+C/X/V を専用イベントに置き換えるため、元のキーに戻す。
             Event::Copy => tap('c'.into(), out),
             Event::Cut => tap('x'.into(), out),
             Event::Paste(_) | Event::PasteImage(_) => tap('v'.into(), out),
             _ => {}
         }
+    }
+
+    fn shift_held(&self) -> bool {
+        [Key::ShiftLeft, Key::ShiftRight]
+            .iter()
+            .any(|k| self.held.contains_key(k))
     }
 
     fn shortcut_held(&self) -> bool {
@@ -462,6 +472,26 @@ mod tests {
         assert_eq!(
             run(&mut i, &[Event::Cut, Event::Paste("secret".into())]),
             [down(0x78), up(0x78), down(0x76), up(0x76)]
+        );
+    }
+
+    #[test]
+    fn shift_insert_and_shift_delete_keep_their_keys() {
+        let mut i = RemoteInput::new(false);
+        let events = [
+            key(Key::ShiftLeft, true, Modifiers::SHIFT),
+            Event::Paste("secret".into()),
+            Event::Cut,
+        ];
+        assert_eq!(
+            run(&mut i, &events),
+            [
+                down(0xffe1),
+                down(0xff63),
+                up(0xff63),
+                down(0xffff),
+                up(0xffff)
+            ]
         );
     }
 
