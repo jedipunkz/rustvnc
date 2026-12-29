@@ -3,8 +3,9 @@ name: release
 # v* タグの push、または手動実行で DMG を作る。
 # 手動実行では選んだ桁だけ version を上げ、ビルドが通ったら main への commit、タグ、リリースを作る。
 # 手動実行でタグを選んだ場合は version を上げず、そのタグのリリースを作り直す。
-# main 以外のブランチで手動実行した場合と、パッケージ関連ファイルを変える PR では、
+# main 以外のブランチで手動実行した場合と、Info.plist かアイコンを変える PR では、
 # DMG を artifact に残すだけで公開しない。
+# この workflow 自体の変更は、そのブランチでの手動実行で確かめる。
 on:
   push:
     tags: ["v*"]
@@ -18,7 +19,6 @@ on:
         required: true
   pull_request:
     paths:
-      - .github/workflows/release.yml
       - macos/Info.plist
       - macos/assets/**
 

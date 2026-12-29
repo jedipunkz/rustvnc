@@ -1,7 +1,12 @@
 name: ci
 
+# Rust のコードか依存が変わる PR でだけ動かす。この workflow 自体の変更は手動実行で確かめる。
 on:
   pull_request:
+    paths:
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - Cargo.lock
   workflow_dispatch:
 
 permissions:
