@@ -298,6 +298,10 @@ fn hidden_session_stops_requesting_updates() {
     assert_eq!(requests.load(Ordering::Relaxed), before);
     assert_eq!(session.status(), Status::Connected);
 
+    // サーバからの通知も入力もなしに再開する。
+    session.set_visible(true);
+    wait("resumed", || requests.load(Ordering::Relaxed) > before);
+
     drop(session);
     server.join().unwrap();
 }

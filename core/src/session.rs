@@ -1,15 +1,15 @@
 use std::{
     future::Ready,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use tokio::{
     net::TcpStream,
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        watch,
+    },
     time::{MissedTickBehavior, interval, timeout},
 };
 use vnc::{
@@ -42,7 +42,7 @@ pub enum Input {
 struct Shared {
     status: Mutex<Status>,
     framebuffer: Mutex<Framebuffer>,
-    visible: AtomicBool,
+    visible: watch::Sender<bool>,
 }
 
 /// 1 接続 = 1 スレッド。drop すると切断する。
@@ -62,7 +62,7 @@ impl Session {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status::Connecting),
             framebuffer: Mutex::default(),
-            visible: AtomicBool::new(true),
+            visible: watch::Sender::new(true),
         });
         let (input, mut rx) = unbounded_channel();
         let worker = Arc::clone(&shared);
@@ -99,8 +99,11 @@ impl Session {
     }
 
     /// 非表示の間は画面更新を要求しない。接続は維持する。
+    /// 毎フレーム呼んでよい。値が変わったときだけ接続スレッドを起こす。
     pub fn set_visible(&self, visible: bool) {
-        self.shared.visible.store(visible, Ordering::Relaxed);
+        self.shared
+            .visible
+            .send_if_modified(|current| std::mem::replace(current, visible) != visible);
     }
 }
 
@@ -123,6 +126,7 @@ async fn run(
     // 無変化時も約 300 byte/s 流れる。問題になれば crate 側に完了イベントを足す。
     let mut refresh = interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut visible = shared.visible.subscribe();
     loop {
         tokio::select! {
             event = vnc.recv_event() => {
@@ -134,9 +138,11 @@ async fn run(
                 Some(input) => send(&vnc, input.into()).await?,
                 None => return Ok(()),
             },
-            _ = refresh.tick(), if shared.visible.load(Ordering::Relaxed) => {
+            _ = refresh.tick(), if *visible.borrow() => {
                 send(&vnc, X11Event::Refresh).await?;
             }
+            // refresh の条件はループの先頭でしか見ないため、切り替え時に起きて評価し直す。
+            _ = visible.changed() => {}
         }
     }
 }
