@@ -4,11 +4,7 @@
 
 A VNC viewer written in Rust. The device list is on the left and the remote screen is on the right.
 
-| Folder | Contents |
-|---|---|
-| `core/` | OS-independent: VNC connection, framebuffer, device list storage |
-| `app/` | GUI and input conversion for macOS and Windows. OS-specific code is in `app/src/platform/` |
-| `macos/`, `windows/` | Files for packaging |
+
 
 ## Install
 
