@@ -296,20 +296,25 @@ impl App {
         }
         let id = device.id;
         let mut devices = self.devices.clone();
+        let mut stale = false;
         if is_new {
             devices.push(device);
         } else if let Some(d) = devices.iter_mut().find(|d| d.id == id) {
+            stale = needs_reconnect(d, &device, password);
             *d = device;
         }
         self.save(devices)?;
         // 旧設定の接続を残さない。
-        self.live.remove(&id);
+        if stale {
+            self.live.remove(&id);
+        }
         self.selected = Some(id);
         Ok(())
     }
 
     fn delete(&mut self, id: u64) -> Result<(), String> {
         keychain::delete(id)?;
+        let selected = selection_after_delete(&self.devices, self.selected, id);
         self.save(
             self.devices
                 .iter()
@@ -318,7 +323,7 @@ impl App {
                 .collect(),
         )?;
         self.live.remove(&id);
-        self.selected = self.devices.first().map(|d| d.id);
+        self.selected = selected;
         Ok(())
     }
 }
@@ -437,6 +442,24 @@ fn new_device() -> Device {
     }
 }
 
+/// 表示名だけの変更なら接続を保つ。
+fn needs_reconnect(old: &Device, new: &Device, password: &str) -> bool {
+    !password.is_empty()
+        || (&old.host, old.port, &old.username) != (&new.host, new.port, &new.username)
+}
+
+/// 選択中のデバイスを消したときだけ、次、なければ前へ選択を移す。`devices` は削除前の一覧。
+fn selection_after_delete(devices: &[Device], selected: Option<u64>, deleted: u64) -> Option<u64> {
+    if selected != Some(deleted) {
+        return selected;
+    }
+    let i = devices.iter().position(|d| d.id == deleted)?;
+    devices
+        .get(i + 1)
+        .or_else(|| devices[..i].last())
+        .map(|d| d.id)
+}
+
 fn edit_dialog(device: Device, is_new: bool) -> Dialog {
     let port = device.port.to_string();
     Dialog::Edit {
@@ -452,4 +475,47 @@ fn field(ui: &mut Ui, label: &str, edit: TextEdit<'_>) {
     let label = ui.label(label);
     ui.add(edit.desired_width(220.0)).labelled_by(label.id);
     ui.end_row();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: u64) -> Device {
+        Device {
+            id,
+            name: "a".into(),
+            host: "h".into(),
+            port: 5900,
+            username: "u".into(),
+        }
+    }
+
+    #[test]
+    fn reconnects_only_when_connection_settings_change() {
+        let old = device(1);
+        let changed = |edit: fn(&mut Device)| {
+            let mut new = old.clone();
+            edit(&mut new);
+            needs_reconnect(&old, &new, "")
+        };
+        assert!(!changed(|_| {}));
+        assert!(!changed(|d| d.name = "b".into()));
+        assert!(changed(|d| d.host = "i".into()));
+        assert!(changed(|d| d.port = 5901));
+        assert!(changed(|d| d.username.clear()));
+        assert!(needs_reconnect(&old, &old, "secret"));
+    }
+
+    #[test]
+    fn selection_moves_only_when_selected_device_is_deleted() {
+        let devices = [device(1), device(2), device(3)];
+        let after = |selected, deleted| selection_after_delete(&devices, Some(selected), deleted);
+        assert_eq!(after(2, 1), Some(2));
+        assert_eq!(after(2, 3), Some(2));
+        assert_eq!(after(1, 1), Some(2));
+        assert_eq!(after(2, 2), Some(3));
+        assert_eq!(after(3, 3), Some(2));
+        assert_eq!(selection_after_delete(&devices[..1], Some(1), 1), None);
+    }
 }
