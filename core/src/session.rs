@@ -1,0 +1,229 @@
+use std::{
+    future::Ready,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use tokio::{
+    net::TcpStream,
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    time::{MissedTickBehavior, interval, timeout},
+};
+use vnc::{
+    ClientKeyEvent, ClientMouseEvent, PixelFormat, VncClient, VncConnector, VncEncoding, VncError,
+    VncEvent, X11Event,
+};
+
+use crate::{Device, Framebuffer};
+
+const TCP_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const REFRESH_INTERVAL: Duration = Duration::from_millis(33);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Connected,
+    Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Input {
+    /// `keysym` は X11 keysym。
+    Key { keysym: u32, down: bool },
+    /// `buttons` は RFB のビットマスク (1=左, 2=中, 4=右, 8/16/32/64=スクロール上下左右)。
+    Pointer { x: u16, y: u16, buttons: u8 },
+}
+
+struct Shared {
+    status: Mutex<Status>,
+    framebuffer: Mutex<Framebuffer>,
+    visible: AtomicBool,
+}
+
+/// 1 接続 = 1 スレッド。drop すると切断する。
+pub struct Session {
+    shared: Arc<Shared>,
+    input: UnboundedSender<Input>,
+}
+
+impl Session {
+    /// `password` は確認ダイアログで止まりうるため、UI ではなく接続スレッドで呼ぶ。
+    /// `on_change` は画面か状態が変わるたびに呼ぶ。
+    pub fn connect(
+        device: Device,
+        password: impl FnOnce() -> Result<String, String> + Send + 'static,
+        on_change: impl Fn() + Send + 'static,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            status: Mutex::new(Status::Connecting),
+            framebuffer: Mutex::default(),
+            visible: AtomicBool::new(true),
+        });
+        let (input, mut rx) = unbounded_channel();
+        let worker = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let result = password().and_then(|password| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let result = runtime.block_on(run(device, password, &worker, &mut rx, &on_change));
+                // 名前解決が残っていても切断を待たせない。
+                runtime.shutdown_background();
+                result
+            });
+            if let Err(message) = result {
+                *worker.status.lock().unwrap() = Status::Failed(message);
+            }
+            on_change();
+        });
+        Self { shared, input }
+    }
+
+    pub fn status(&self) -> Status {
+        self.shared.status.lock().unwrap().clone()
+    }
+
+    pub fn framebuffer(&self) -> MutexGuard<'_, Framebuffer> {
+        self.shared.framebuffer.lock().unwrap()
+    }
+
+    pub fn send(&self, input: Input) {
+        // 切断後の入力は捨ててよい。切断自体は status で通知する。
+        let _ = self.input.send(input);
+    }
+
+    /// 非表示の間は画面更新を要求しない。接続は維持する。
+    pub fn set_visible(&self, visible: bool) {
+        self.shared.visible.store(visible, Ordering::Relaxed);
+    }
+}
+
+/// `Ok` は利用者による切断。それ以外の終了はすべて `Err`。
+async fn run(
+    device: Device,
+    password: String,
+    shared: &Shared,
+    rx: &mut UnboundedReceiver<Input>,
+    on_change: &impl Fn(),
+) -> Result<(), String> {
+    let vnc = tokio::select! {
+        result = open(device, password) => result?,
+        () = closed(rx) => return Ok(()),
+    };
+    *shared.status.lock().unwrap() = Status::Connected;
+    on_change();
+
+    // ponytail: vnc-rs は更新完了を通知しないため、応答を待たず定期的に差分を要求する。
+    // 無変化時も約 300 byte/s 流れる。問題になれば crate 側に完了イベントを足す。
+    let mut refresh = interval(REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            event = vnc.recv_event() => {
+                if apply(event.map_err(describe)?, &mut shared.framebuffer.lock().unwrap())? {
+                    on_change();
+                }
+            }
+            input = rx.recv() => match input {
+                Some(input) => send(&vnc, input.into()).await?,
+                None => return Ok(()),
+            },
+            _ = refresh.tick(), if shared.visible.load(Ordering::Relaxed) => {
+                send(&vnc, X11Event::Refresh).await?;
+            }
+        }
+    }
+}
+
+async fn closed(rx: &mut UnboundedReceiver<Input>) {
+    while rx.recv().await.is_some() {}
+}
+
+async fn send(vnc: &VncClient, event: X11Event) -> Result<(), String> {
+    timeout(SEND_TIMEOUT, vnc.input(event))
+        .await
+        .map_err(|_| "サーバが応答しない".to_owned())?
+        .map_err(describe)
+}
+
+async fn open(device: Device, password: String) -> Result<VncClient, String> {
+    let tcp = timeout(
+        TCP_TIMEOUT,
+        TcpStream::connect((device.host.as_str(), device.port)),
+    )
+    .await
+    .map_err(|_| "接続がタイムアウトした".to_owned())?
+    .map_err(|e| format!("接続できない: {e}"))?;
+    tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+
+    let mut connector = VncConnector::<_, Ready<Result<String, VncError>>>::new(tcp)
+        // Tight は JPEG が混ざり別途デコーダが要るため使わない。
+        .add_encoding(VncEncoding::Zrle)
+        .add_encoding(VncEncoding::CopyRect)
+        .add_encoding(VncEncoding::Raw)
+        .add_encoding(VncEncoding::DesktopSizePseudo)
+        .set_pixel_format(PixelFormat::rgba());
+    // ユーザー名があるときは VNC 認証を設定しない。偽サーバが方式を格下げして
+    // OS アカウントのパスワードを弱い DES 応答で引き出すのを防ぐ。
+    if !device.username.is_empty() {
+        connector = connector.set_ard_credentials(device.username, password);
+    } else if !password.is_empty() {
+        connector = connector.set_auth_method(std::future::ready(Ok(password)));
+    }
+
+    let handshake = async { connector.build()?.try_start().await?.finish() };
+    timeout(HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .map_err(|_| "VNC の応答がタイムアウトした".to_owned())?
+        .map_err(describe)
+}
+
+/// 画面が変わったら `true`。
+fn apply(event: VncEvent, fb: &mut Framebuffer) -> Result<bool, String> {
+    match event {
+        VncEvent::SetResolution(s) => fb.resize(s.width, s.height),
+        VncEvent::RawImage(rect, data) => fb.draw(rect, &data)?,
+        VncEvent::Copy(dst, src) => fb.copy(dst, src)?,
+        VncEvent::Error(message) => return Err(format!("切断された: {message}")),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn describe(error: VncError) -> String {
+    match error {
+        VncError::NoPassword => "パスワードが必要。デバイスを編集して設定する".into(),
+        VncError::WrongPassword => "パスワードが違う".into(),
+        VncError::ArdAuthFailed(reason) => format!("ユーザー名かパスワードが違う ({reason})"),
+        VncError::ArdNotOffered => {
+            "サーバが Apple 認証に非対応。ユーザー名を空にして VNC パスワードを使う".into()
+        }
+        VncError::ClientNotRunning => "サーバとの接続が切れた".into(),
+        VncError::InvalidImageData => {
+            "画面データを扱えない (解像度の上限は約 829 万画素 = 3840x2160)".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+impl From<Input> for X11Event {
+    fn from(input: Input) -> Self {
+        match input {
+            Input::Key { keysym, down } => X11Event::KeyEvent(ClientKeyEvent {
+                keycode: keysym,
+                down,
+            }),
+            Input::Pointer { x, y, buttons } => X11Event::PointerEvent(ClientMouseEvent {
+                position_x: x,
+                position_y: y,
+                bottons: buttons,
+            }),
+        }
+    }
+}
