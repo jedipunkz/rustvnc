@@ -1,5 +1,7 @@
 # rustvnc
 
+<img src="macos/assets/icon.png" alt="rustvnc icon" width="128">
+
 A VNC viewer written in Rust. The device list is on the left and the remote screen is on the right.
 
 | Folder | Contents |
