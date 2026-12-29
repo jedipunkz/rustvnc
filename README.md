@@ -37,11 +37,10 @@ The device list is stored in `~/Library/Application Support/rustvnc/devices.json
 
 ## Release
 
-1. Bump `version` in `Cargo.toml`.
-2. Run `cargo check` to update `Cargo.lock`.
-3. Push to `main`.
-4. Start the `release` workflow in one of two ways.
-   - Manual: Actions > release > Run workflow, with `main` selected. This also creates the tag `v<version>`.
-   - Tag: `git tag v<version> && git push origin v<version>`
+1. Open Actions > release > Run workflow, with `main` selected.
+2. Choose `patch`, `minor` or `major`, and run it.
 
-A manual run on any other branch keeps the DMG as an Actions artifact and does not publish it.
+The workflow raises the version and builds the DMG. If the build succeeds, it pushes the version commit and the tag `v<version>` to `main` and publishes the release. Do not change `version` in `Cargo.toml` by hand.
+
+- If only the "Publish release" step fails, run the workflow again with the tag selected instead of `main`. The version is not raised in that case.
+- A manual run on any other branch keeps the DMG as an Actions artifact and does not publish it.
