@@ -1,6 +1,8 @@
 use std::{
-    future::Ready,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -168,26 +170,51 @@ async fn open(device: Device, password: String) -> Result<VncClient, String> {
     .map_err(|e| format!("接続できない: {e}"))?;
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
 
-    let mut connector = VncConnector::<_, Ready<Result<String, VncError>>>::new(tcp)
+    let mut connector = VncConnector::new(tcp)
         // Tight は JPEG が混ざり別途デコーダが要るため使わない。
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo)
         .set_pixel_format(PixelFormat::rgba());
+    let password_used = Arc::new(AtomicBool::new(false));
+    let used = Arc::clone(&password_used);
     // ユーザー名があるときは VNC 認証を設定しない。偽サーバが方式を格下げして
     // OS アカウントのパスワードを弱い DES 応答で引き出すのを防ぐ。
     if !device.username.is_empty() {
         connector = connector.set_ard_credentials(device.username, password);
     } else if !password.is_empty() {
-        connector = connector.set_auth_method(std::future::ready(Ok(password)));
+        connector = connector.set_auth_method(async move {
+            used.store(true, Ordering::Relaxed);
+            Ok(password)
+        });
     }
 
     let handshake = async { connector.build()?.try_start().await?.finish() };
     timeout(HANDSHAKE_TIMEOUT, handshake)
         .await
         .map_err(|_| "VNC の応答がタイムアウトした".to_owned())?
-        .map_err(describe)
+        .map_err(|error| match error {
+            VncError::General(reason)
+                if password_used.load(Ordering::Relaxed) && is_server_reason(&reason) =>
+            {
+                if reason.is_empty() {
+                    describe(VncError::WrongPassword)
+                } else {
+                    format!("パスワードが違う ({reason})")
+                }
+            }
+            other => describe(other),
+        })
+}
+
+/// vnc-rs 0.6.1 は RFB 3.8 の認証拒否を、サーバの理由を入れた `General` で返す。
+/// パスワードを使った後に出る `General` は、ほかに crate 自身の次の 2 文言しかない。
+/// 長すぎる文字列は、認証後の画面名でも起きるため拒否とは断定しない。
+/// 試行回数超過などの拒否も「パスワードが違う」になるが、理由を併記するので区別できる。
+fn is_server_reason(message: &str) -> bool {
+    message != "VNC string exceeds size limit"
+        && !message.starts_with("Unknown authentication result: ")
 }
 
 /// 画面が変わったら `true`。
