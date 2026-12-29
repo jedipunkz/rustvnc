@@ -3,9 +3,9 @@ name: release
 # v* タグの push、または手動実行で macOS の DMG と Windows の exe を作る。
 # 手動実行では選んだ桁だけ version を上げ、ビルドが通ったら main への commit、タグ、リリースを作る。
 # 手動実行でタグを選んだ場合は version を上げず、そのタグのリリースを作り直す。
-# main 以外のブランチで手動実行した場合と、Info.plist かアイコンを変える PR では、
+# main 以外のブランチで手動実行した場合は、
 # 成果物を artifact に残すだけで公開しない。
-# この workflow 自体の変更は、そのブランチでの手動実行で確かめる。
+# PR では動かさない。この workflow やアイコンの変更は、そのブランチでの手動実行で確かめる。
 on:
   push:
     tags: ["v*"]
@@ -17,17 +17,12 @@ on:
         options: [patch, minor, major]
         default: patch
         required: true
-  pull_request:
-    paths:
-      - macos/Info.plist
-      - macos/assets/**
-      - windows/**
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -168,9 +163,7 @@ jobs:
   # 書き込み権限を、依存クレートのコードが動くビルドのジョブに渡さないため分ける。
   publish:
     needs: [version, macos, windows]
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)
+    if: github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
