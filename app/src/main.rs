@@ -1,5 +1,8 @@
+// リリース版ではコンソールを開かない。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod input;
-mod keychain;
+mod platform;
 
 use std::{
     collections::HashMap,
@@ -19,8 +22,7 @@ use rustvnc_core::{Device, Session, Status, load_devices, save_devices};
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            // 空のアイコンを渡し、eframe の既定アイコンで .app のものが上書きされるのを防ぐ。
-            .with_icon(egui::IconData::default())
+            .with_icon(platform::window_icon())
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
@@ -29,7 +31,7 @@ fn main() -> eframe::Result {
         "rustvnc",
         options,
         Box::new(|cc| {
-            // Cmd +/-/0 はリモートへ送るため、egui 側の拡大縮小を止める。
+            // Cmd/Ctrl と +/-/0 はリモートへ送るため、egui 側の拡大縮小を止める。
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             Ok(Box::new(App::new()?))
         }),
@@ -65,9 +67,9 @@ struct App {
 
 impl App {
     fn new() -> Result<Self, String> {
-        let path = std::env::home_dir()
-            .ok_or("ホームディレクトリが不明")?
-            .join("Library/Application Support/rustvnc/devices.json");
+        let path = platform::data_dir()
+            .ok_or("設定の保存先が不明")?
+            .join("devices.json");
         // 壊れたファイルを空の一覧で上書きしないよう、読めなければ起動しない。
         let devices =
             load_devices(&path).map_err(|e| format!("{} を読めない: {e}", path.display()))?;
@@ -91,7 +93,7 @@ impl App {
         let (id, ctx) = (device.id, ctx.clone());
         let session = Session::connect(
             device.clone(),
-            move || keychain::get(id),
+            move || platform::get(id),
             move || ctx.request_repaint(),
         );
         // TLS で認証するのは Mac 以外。
@@ -320,7 +322,7 @@ impl App {
                         field(ui, "パスワード", TextEdit::singleline(password).password(true).hint_text(hint));
                     });
                     ui.add_space(12.0);
-                    ui.weak("パスワードは macOS キーチェーンに保存する。");
+                    ui.weak(format!("パスワードは {} に保存する。", platform::CREDENTIAL_STORE));
                     ui.weak("wayvnc などの TLS 接続を除き、画面と入力は暗号化されない。信頼できないネットワークでは SSH トンネルか VPN を使う。");
                     let selection = ui.visuals().selection;
                     if !error.is_empty() {
@@ -380,7 +382,7 @@ impl App {
             device.name.clone_from(&device.host);
         }
         if !password.is_empty() {
-            keychain::set(device.id, password)?;
+            platform::set(device.id, password)?;
         }
         let id = device.id;
         let mut devices = self.devices.clone();
@@ -405,7 +407,7 @@ impl App {
     }
 
     fn delete(&mut self, id: u64) -> Result<(), String> {
-        keychain::delete(id)?;
+        platform::delete(id)?;
         let selected = selection_after_delete(&self.devices, self.selected, id);
         self.save(
             self.devices
@@ -662,7 +664,7 @@ fn field(ui: &mut Ui, label: &str, edit: TextEdit<'_>) -> Response {
 /// 押しっぱなしと IME の変換確定を除いた Enter。
 fn enter_pressed(ui: &Ui) -> bool {
     ui.input(|i| {
-        // macOS の winit は変換確定の Enter を送らないが、同じフレームに来ても保存しない。
+        // 変換確定の Enter が同じフレームに来ても保存しない。
         !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
             && i.events.iter().any(|e| {
                 matches!(
@@ -678,7 +680,7 @@ fn enter_pressed(ui: &Ui) -> bool {
     })
 }
 
-/// macOS の並びで右端に主ボタン、その左にキャンセルを置く。
+/// 右端に主ボタン、その左にキャンセルを置く。
 fn buttons(ui: &mut Ui, primary: &str, fill: Color32, text: Color32) -> (Response, Response) {
     ui.add_space(16.0);
     ui.horizontal(|ui| {

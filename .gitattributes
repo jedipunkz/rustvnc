@@ -1,0 +1,2 @@
+# Windows でも LF で取り出す。set-version.sh と rustfmt が CRLF を扱えない。
+* text=auto eol=lf

@@ -1,11 +1,24 @@
-//! パスワードを macOS キーチェーンに保存する。
+//! macOS 固有の処理。パスワードはキーチェーンに保存する。
 
+use std::path::PathBuf;
+
+use eframe::egui::IconData;
 use security_framework::passwords::{
     delete_generic_password, get_generic_password, set_generic_password,
 };
 
+pub const CREDENTIAL_STORE: &str = "macOS キーチェーン";
 const SERVICE: &str = "rustvnc";
 const NOT_FOUND: i32 = -25300; // errSecItemNotFound
+
+pub fn data_dir() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join("Library/Application Support/rustvnc"))
+}
+
+/// 空のアイコンを返し、eframe の既定アイコンで .app のものが上書きされるのを防ぐ。
+pub fn window_icon() -> IconData {
+    IconData::default()
+}
 
 pub fn get(id: u64) -> Result<String, String> {
     match get_generic_password(SERVICE, &id.to_string()) {
