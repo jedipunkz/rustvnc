@@ -2,17 +2,23 @@ name: release
 
 # v* タグの push、または手動実行で DMG を作る。
 # 手動実行では Cargo.toml の version からタグとリリースを作る。
-# main 以外のブランチで手動実行した場合は、DMG を artifact に残すだけで公開しない。
+# main 以外のブランチで手動実行した場合と、パッケージ関連ファイルを変える PR では、
+# DMG を artifact に残すだけで公開しない。
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - macos/Info.plist
+      - macos/assets/**
 
 permissions:
   contents: read
 
 concurrency:
-  group: release
+  group: ${{ github.event_name == 'pull_request' && github.ref || 'release' }}
   cancel-in-progress: false
 
 jobs:
@@ -59,12 +65,21 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           app=target/dmg/rustvnc.app
-          mkdir -p "$app/Contents/MacOS"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           lipo -create -output "$app/Contents/MacOS/rustvnc" \
             target/{aarch64,x86_64}-apple-darwin/release/rustvnc
           sed -e "s/__VERSION__/$VERSION/" -e "s/__MIN_MACOS__/$MACOSX_DEPLOYMENT_TARGET/" \
             macos/Info.plist > "$app/Contents/Info.plist"
           plutil -lint "$app/Contents/Info.plist"
+          iconset=target/AppIcon.iconset
+          mkdir -p "$iconset"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" macos/assets/icon.png \
+              --out "$iconset/icon_${size}x${size}.png"
+            sips -z "$((size * 2))" "$((size * 2))" macos/assets/icon.png \
+              --out "$iconset/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$iconset"
           # Apple の証明書がないため ad-hoc 署名にする。公証はされない。
           codesign --force --sign - "$app"
           codesign --verify --strict --verbose=2 "$app"
@@ -82,7 +97,9 @@ jobs:
   # 書き込み権限を、依存クレートのコードが動く build ジョブに渡さないため分ける。
   publish:
     needs: build
-    if: github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
