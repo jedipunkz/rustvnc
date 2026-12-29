@@ -6,7 +6,6 @@ name: release
 on:
   push:
     tags: ["v*"]
-    branches: ["claude/optimistic-bohr-yf7mst"]
   workflow_dispatch:
 
 permissions:
