@@ -19,6 +19,8 @@ use rustvnc_core::{Device, Session, Status, load_devices, save_devices};
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            // 空のアイコンを渡し、eframe の既定アイコンで .app のものが上書きされるのを防ぐ。
+            .with_icon(egui::IconData::default())
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([640.0, 400.0]),
         ..Default::default()
