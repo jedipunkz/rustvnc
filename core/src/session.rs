@@ -19,11 +19,15 @@ use vnc::{
     VncEvent, X11Event,
 };
 
-use crate::{Device, Framebuffer};
+use crate::{
+    Device, Framebuffer,
+    vencrypt::{self, Stream},
+};
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const NO_PASSWORD: &str = "パスワードが必要。デバイスを編集して設定する";
 const REFRESH_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +35,15 @@ pub enum Status {
     Connecting,
     Connected,
     Failed(String),
+    /// 証明書が `Device::fingerprint` と一致しない。値はサーバの指紋。
+    /// 認証情報は送っていない。利用者が確認したら `fingerprint` に入れて接続し直す。
+    Untrusted(String),
+}
+
+impl From<String> for Status {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +82,7 @@ impl Session {
         let (input, mut rx) = unbounded_channel();
         let worker = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let result = password().and_then(|password| {
+            let result = password().map_err(Status::from).and_then(|password| {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -79,8 +92,8 @@ impl Session {
                 runtime.shutdown_background();
                 result
             });
-            if let Err(message) = result {
-                *worker.status.lock().unwrap() = Status::Failed(message);
+            if let Err(status) = result {
+                *worker.status.lock().unwrap() = status;
             }
             on_change();
         });
@@ -116,7 +129,7 @@ async fn run(
     shared: &Shared,
     rx: &mut UnboundedReceiver<Input>,
     on_change: &impl Fn(),
-) -> Result<(), String> {
+) -> Result<(), Status> {
     let vnc = tokio::select! {
         result = open(device, password) => result?,
         () = closed(rx) => return Ok(()),
@@ -160,7 +173,7 @@ async fn send(vnc: &VncClient, event: X11Event) -> Result<(), String> {
         .map_err(describe)
 }
 
-async fn open(device: Device, password: String) -> Result<VncClient, String> {
+async fn open(device: Device, password: String) -> Result<VncClient, Status> {
     let tcp = timeout(
         TCP_TIMEOUT,
         TcpStream::connect((device.host.as_str(), device.port)),
@@ -170,7 +183,19 @@ async fn open(device: Device, password: String) -> Result<VncClient, String> {
     .map_err(|e| format!("接続できない: {e}"))?;
     tcp.set_nodelay(true).map_err(|e| e.to_string())?;
 
-    let mut connector = VncConnector::new(tcp)
+    timeout(HANDSHAKE_TIMEOUT, handshake(tcp, device, password))
+        .await
+        .map_err(|_| "VNC の応答がタイムアウトした".to_owned())?
+}
+
+async fn handshake(tcp: TcpStream, device: Device, password: String) -> Result<VncClient, Status> {
+    // ユーザー名の要る方式のうち、Apple 認証だけは vnc-rs が処理する。
+    let stream: Box<dyn Stream> = if device.username.is_empty() {
+        Box::new(tcp)
+    } else {
+        vencrypt::negotiate(tcp, &device, &password).await?
+    };
+    let mut connector = VncConnector::new(stream)
         // Tight は JPEG が混ざり別途デコーダが要るため使わない。
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::CopyRect)
@@ -191,10 +216,8 @@ async fn open(device: Device, password: String) -> Result<VncClient, String> {
     }
 
     let handshake = async { connector.build()?.try_start().await?.finish() };
-    timeout(HANDSHAKE_TIMEOUT, handshake)
-        .await
-        .map_err(|_| "VNC の応答がタイムアウトした".to_owned())?
-        .map_err(|error| match error {
+    handshake.await.map_err(|error| {
+        Status::Failed(match error {
             VncError::General(reason)
                 if password_used.load(Ordering::Relaxed) && is_server_reason(&reason) =>
             {
@@ -206,6 +229,7 @@ async fn open(device: Device, password: String) -> Result<VncClient, String> {
             }
             other => describe(other),
         })
+    })
 }
 
 /// vnc-rs 0.6.1 は RFB 3.8 の認証拒否を、サーバの理由を入れた `General` で返す。
@@ -231,11 +255,16 @@ fn apply(event: VncEvent, fb: &mut Framebuffer) -> Result<bool, String> {
 
 fn describe(error: VncError) -> String {
     match error {
-        VncError::NoPassword => "パスワードが必要。デバイスを編集して設定する".into(),
+        VncError::NoPassword => NO_PASSWORD.into(),
         VncError::WrongPassword => "パスワードが違う".into(),
         VncError::ArdAuthFailed(reason) => format!("ユーザー名かパスワードが違う ({reason})"),
         VncError::ArdNotOffered => {
-            "サーバが Apple 認証に非対応。ユーザー名を空にして VNC パスワードを使う".into()
+            "サーバがユーザー名での認証に非対応。ユーザー名を空にして VNC パスワードを使う".into()
+        }
+        VncError::General(m)
+            if m == "Security type apart from Vnc Auth has not been implemented" =>
+        {
+            "サーバが VNC パスワード認証に非対応。ユーザー名も設定する".into()
         }
         VncError::ClientNotRunning => "サーバとの接続が切れた".into(),
         VncError::InvalidImageData => {

@@ -23,6 +23,7 @@ cargo test --workspace
 ```
 
 - Connecting to a Mac: enable Screen Sharing on it, then set the user name and the Mac login password.
+- Connecting to wayvnc or another server that offers VeNCrypt `X509Plain`: set the user name and password configured on the server. On the first connection, compare the displayed fingerprint with `openssl x509 -in <certificate> -noout -fingerprint -sha256` on the server.
 - Connecting to anything else: leave the user name empty and set the VNC password.
 - Key input is sent only while the remote screen is focused. Click it to focus; a border appears.
 
@@ -30,7 +31,7 @@ The device list is stored in `~/Library/Application Support/rustvnc/devices.json
 
 ## Limitations
 
-- VNC traffic is not encrypted. Use an SSH tunnel or a VPN on untrusted networks.
+- VNC traffic is encrypted only with VeNCrypt `X509Plain`. Otherwise, use an SSH tunnel or a VPN on untrusted networks.
 - The remote resolution is limited to about 8.29 million pixels (3840x2160). 5K screens cannot be connected (a `vnc-rs` limit).
 - The Eisu / Kana keys and clipboard sharing are not supported.
 

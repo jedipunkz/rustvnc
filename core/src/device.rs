@@ -9,9 +9,12 @@ pub struct Device {
     pub name: String,
     pub host: String,
     pub port: u16,
-    /// 空なら VNC パスワード認証、値があれば Apple (ARD) 認証。
+    /// 空なら VNC パスワード認証、値があれば VeNCrypt (TLS) か Apple (ARD) 認証。
     #[serde(default)]
     pub username: String,
+    /// 信頼した TLS 証明書の SHA-256。空なら未確認。値があれば TLS 以外で接続しない。
+    #[serde(default)]
+    pub fingerprint: String,
 }
 
 /// ファイルが無ければ空。壊れている場合は上書きで失わないようエラーを返す。
@@ -49,6 +52,7 @@ mod tests {
             host: "192.0.2.1".into(),
             port: 5900,
             username: String::new(),
+            fingerprint: "AB:CD".into(),
         }];
         save_devices(&path, &devices).unwrap();
         assert_eq!(load_devices(&path).unwrap(), devices);
@@ -68,6 +72,7 @@ mod tests {
             host: "192.0.2.1".into(),
             port: 5900,
             username: "user".into(),
+            fingerprint: String::new(),
         };
         save_devices(&path, std::slice::from_ref(&device)).unwrap();
         device.name = "b".into();
@@ -79,9 +84,10 @@ mod tests {
     }
 
     #[test]
-    fn username_is_optional_in_the_file() {
+    fn added_fields_are_optional_in_the_file() {
         let json = r#"{"id":1,"name":"a","host":"192.0.2.1","port":5900}"#;
         let device: Device = serde_json::from_str(json).unwrap();
         assert_eq!(device.username, "");
+        assert_eq!(device.fingerprint, "");
     }
 }

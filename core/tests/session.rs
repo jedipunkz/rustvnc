@@ -27,6 +27,7 @@ fn device(port: u16) -> Device {
         host: "127.0.0.1".into(),
         port,
         username: String::new(),
+        fingerprint: String::new(),
     }
 }
 
@@ -343,6 +344,146 @@ fn hidden_session_stops_requesting_updates() {
     session.set_visible(true);
     wait("resumed", || requests.load(Ordering::Relaxed) > before);
 
+    drop(session);
+    server.join().unwrap();
+}
+
+/// VeNCrypt X509Plain のサーバとして 1 接続を受け、TLS で届いた認証情報を返す。
+/// `accept` なら認証を通し、続けて画面を送る。
+fn serve_tls(accept: bool) -> (u16, thread::JoinHandle<Vec<u8>>) {
+    use tokio_rustls::rustls::{ServerConfig, ServerConnection, StreamOwned, crypto::aws_lc_rs};
+
+    let cert = rcgen::generate_simple_self_signed(["vnc".to_owned()]).unwrap();
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            cert.signing_key.serialize_der().try_into().unwrap(),
+        )
+        .unwrap();
+    let config = Arc::new(config);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        // 1 回目は指紋の確認、2 回目は指紋を渡した接続。
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"RFB 003.008\n").unwrap();
+            read::<12>(&mut s);
+            s.write_all(&[3, 19, 129, 5]).unwrap();
+            assert_eq!(read::<1>(&mut s), [19]);
+            s.write_all(&[0, 2]).unwrap();
+            assert_eq!(read::<2>(&mut s), [0, 2]);
+            s.write_all(&[0, 1, 0, 0, 1, 6]).unwrap(); // X509Plain
+            assert_eq!(read::<4>(&mut s), [0, 0, 1, 6]);
+            s.write_all(&[1]).unwrap();
+            let tls = ServerConnection::new(Arc::clone(&config)).unwrap();
+            let mut s = StreamOwned::new(tls, s);
+            let mut credentials = [0; 8 + 4 + 6];
+            if s.read_exact(&mut credentials).is_err() {
+                continue;
+            }
+            received.extend(credentials);
+            if !accept {
+                s.write_all(&[0, 0, 0, 1, 0, 0, 0, 6]).unwrap();
+                s.write_all(b"denied").unwrap();
+                continue;
+            }
+            s.write_all(&[0; 4]).unwrap();
+            s.read_exact(&mut [0]).unwrap(); // ClientInit
+            s.write_all(&[0, 2, 0, 1]).unwrap(); // 2x1
+            s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+                .unwrap();
+            s.write_all(&[0, 0, 0, 1, b't']).unwrap();
+            s.write_all(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0])
+                .unwrap();
+            s.write_all(&[10, 20, 30, 0, 40, 50, 60, 0]).unwrap();
+            let _ = s.read_to_end(&mut Vec::new());
+        }
+        received
+    });
+    (port, server)
+}
+
+/// 未確認の証明書で止まることを確かめ、指紋を信頼した設定を返す。
+fn trusted(port: u16) -> Device {
+    let mut d = device(port);
+    d.username = "user".into();
+    d.fingerprint = "00:11".into(); // 不一致も未確認と同じ扱い
+    let session = Session::connect(d.clone(), || Ok("secret".into()), || {});
+    wait("untrusted", || match session.status() {
+        Status::Untrusted(f) => {
+            d.fingerprint = f;
+            true
+        }
+        _ => false,
+    });
+    assert_eq!(d.fingerprint.len(), 32 * 3 - 1);
+    d
+}
+
+#[test]
+fn tls_login_sends_credentials_only_to_a_trusted_certificate() {
+    let (port, server) = serve_tls(true);
+    let d = trusted(port);
+    let session = Session::connect(d, || Ok("secret".into()), || {});
+    let mut pixels = Vec::new();
+    wait("pixels", || {
+        if let Some(p) = session.framebuffer().take_patch() {
+            pixels = p.rgba;
+        }
+        pixels == [10, 20, 30, 255, 40, 50, 60, 255]
+    });
+    drop(session);
+    // 届いたのは信頼後の 1 回分だけ。
+    assert_eq!(server.join().unwrap(), b"\0\0\0\x04\0\0\0\x06usersecret");
+}
+
+#[test]
+fn tls_login_rejection_is_reported() {
+    let (port, server) = serve_tls(false);
+    let d = trusted(port);
+    let session = Session::connect(d, || Ok("secret".into()), || {});
+    assert_eq!(
+        wait_failure(&session),
+        "ユーザー名かパスワードが違う (denied)"
+    );
+    server.join().unwrap();
+}
+
+/// TLS で接続したことのあるサーバが TLS を出さなくなったら、認証なしでも接続しない。
+#[test]
+fn refuses_downgrade_from_tls() {
+    let (port, server) = serve(|mut s| {
+        s.write_all(b"RFB 003.008\n").unwrap();
+        read::<12>(&mut s);
+        s.write_all(&[2, 1, 30]).unwrap(); // security: None, Apple
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "client answered: {rest:?}");
+    });
+    let mut d = device(port);
+    d.username = "user".into();
+    d.fingerprint = "00:11".into();
+    let session = Session::connect(d, || Ok("secret".into()), || {});
+    assert!(wait_failure(&session).contains("TLS を提示しない"));
+    server.join().unwrap();
+}
+
+/// VeNCrypt を出さないサーバとの、ユーザー名ありの接続はこれまでどおり通る。
+#[test]
+fn username_without_tls_still_connects() {
+    let (port, server) = serve(|mut s| {
+        handshake(&mut s);
+        let _ = s.read_to_end(&mut Vec::new());
+    });
+    let mut d = device(port);
+    d.username = "user".into();
+    let session = Session::connect(d, || Ok("secret".into()), || {});
+    wait("connected", || session.status() == Status::Connected);
     drop(session);
     server.join().unwrap();
 }
